@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -61,6 +62,13 @@ type dshExecuteCommand struct {
 	Model           *dshModelSelection `json:"model,omitempty"`
 	ReasoningEffort string             `json:"reasoning_effort,omitempty"`
 	MCPServers      []dshMCPServer     `json:"mcp_servers"`
+}
+
+type dshSupplementCommand struct {
+	Version   int    `json:"v"`
+	Type      string `json:"type"`
+	RequestID string `json:"request_id"`
+	Text      string `json:"text"`
 }
 
 type dshCancelCommand struct {
@@ -299,13 +307,13 @@ func (b *dshBackend) Execute(ctx context.Context, prompt string, opts ExecOption
 		_ = stdout.Close()
 	}()
 
+	state := &dshRunState{usage: make(map[string]TokenUsage), supplementReady: &atomic.Bool{}}
 	go func() {
 		defer cancel()
 		defer close(msgCh)
 		defer close(resCh)
 		defer func() { _ = stdin.Close() }()
 		started := time.Now()
-		state := dshRunState{usage: make(map[string]TokenUsage)}
 		scanner := newAgentStreamScanner(stdout)
 		for scanner.Scan() {
 			line := strings.TrimSpace(scanner.Text())
@@ -318,7 +326,7 @@ func (b *dshBackend) Execute(ctx context.Context, prompt string, opts ExecOption
 				continue
 			}
 			state.frameCount++
-			handleDshFrame(frame, requestID, msgCh, &state)
+			handleDshFrame(frame, requestID, msgCh, state)
 		}
 		scanErr := scanner.Err()
 		if scanErr != nil {
@@ -360,10 +368,28 @@ func (b *dshBackend) Execute(ctx context.Context, prompt string, opts ExecOption
 		resCh <- *result
 	}()
 
-	return &Session{Messages: msgCh, Result: resCh}, nil
+	session := &Session{Messages: msgCh, Result: resCh}
+	if opts.EnableTaskSupplement && state.supplementReady != nil {
+		session.Supplement = func(_ context.Context, text string) error {
+			if !state.supplementReady.Load() || runCtx.Err() != nil {
+				return ErrSupplementTurnEnded
+			}
+			if strings.TrimSpace(text) == "" {
+				return nil
+			}
+			return writeFrame(dshSupplementCommand{
+				Version: DshProtocolVersion, Type: "supplement",
+				RequestID: requestID, Text: text,
+			})
+		}
+		session.SupplementReady = state.supplementReady.Load
+	}
+	return session, nil
 }
 
 type dshRunState struct {
+	supplementReady *atomic.Bool
+
 	ready         bool
 	sessionID     string
 	protocolError string
@@ -386,6 +412,9 @@ func handleDshFrame(frame dshFrame, requestID string, ch chan<- Message, state *
 		state.ready = frame.Runtime == "dsh"
 	case "session":
 		state.sessionID = frame.SessionID
+		if state.supplementReady != nil {
+			state.supplementReady.Store(true)
+		}
 		trySend(ch, Message{Type: MessageStatus, Status: "running", SessionID: frame.SessionID})
 	case "text":
 		if frame.Content != "" {

@@ -90,6 +90,82 @@ printf '%s\n' '{"v":1,"type":"result","request_id":"task-1","status":"completed"
 	}
 }
 
+func TestDshBackendSupplementReachesProtocol(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell fixture")
+	}
+	bin := writeDshFixture(t, `
+printf '%s\n' '{"v":1,"type":"ready","runtime":"dsh","plugin_version":"test","capabilities":{}}'
+IFS= read -r execute
+case "$execute" in *'"type":"execute"'*) ;; *) exit 8 ;; esac
+printf '%s\n' '{"v":1,"type":"session","request_id":"task-supp","session_id":"session-supp","resumed":false}'
+IFS= read -r supplement
+case "$supplement" in *'"type":"supplement"'*'"text":"correct course"'*) ;; *) exit 9 ;; esac
+printf '%s\n' '{"v":1,"type":"result","request_id":"task-supp","status":"completed","session_id":"session-supp","output":"ok","resume_rejected":false}'
+`)
+	b, err := New("dsh", Config{ExecutablePath: bin, TaskID: "task-supp", Logger: slog.Default()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	session, err := b.Execute(context.Background(), "do work", ExecOptions{
+		Cwd:                 t.TempDir(),
+		Timeout:             5 * time.Second,
+		EnableTaskSupplement: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Consume the session message so the backend sees the session frame before
+	// it sets supplement-ready; the fixture only prints its session frame after
+	// the execute command, which happens synchronously in Execute.
+	message := <-session.Messages
+	if message.SessionID != "session-supp" {
+		t.Fatalf("bad session message: %#v", message)
+	}
+	// The session frame is processed asynchronously; poll briefly for readiness.
+	deadline := time.Now().Add(2 * time.Second)
+	for session.SupplementReady == nil || !session.SupplementReady() {
+		if time.Now().After(deadline) {
+			t.Fatal("supplement never became ready")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if err := session.Supplement(context.Background(), "correct course"); err != nil {
+		t.Fatalf("supplement failed: %v", err)
+	}
+	for range session.Messages {
+	}
+	result := <-session.Result
+	if result.Status != "completed" {
+		t.Fatalf("bad result: %#v", result)
+	}
+}
+
+func TestDshBackendSupplementDisabledWithoutFlag(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell fixture")
+	}
+	bin := writeDshFixture(t, `
+printf '%s\n' '{"v":1,"type":"ready","runtime":"dsh","plugin_version":"test","capabilities":{}}'
+IFS= read -r execute
+printf '%s\n' '{"v":1,"type":"result","request_id":"task-nosupp","status":"completed","session_id":"s","output":"ok","resume_rejected":false}'
+`)
+	b, err := New("dsh", Config{ExecutablePath: bin, TaskID: "task-nosupp", Logger: slog.Default()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	session, err := b.Execute(context.Background(), "do work", ExecOptions{Cwd: t.TempDir(), Timeout: 5 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if session.Supplement != nil || session.SupplementReady != nil {
+		t.Fatalf("supplement should be nil without EnableTaskSupplement")
+	}
+	for range session.Messages {
+	}
+	<-session.Result
+}
+
 func TestDshBackendCancellationUsesProtocol(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("shell fixture")

@@ -158,6 +158,12 @@ func SupportsTaskSupplement(provider, version string) bool {
 		// userMessage entries to the running turn and to report each as a
 		// user_input step on the stream-json output.
 		minimum = "1.4.8"
+	case "dsh":
+		// DSH drives its own agent loop; the multica DSH bundle accepts a
+		// supplement command that reaches the running agent via Agent.steer(),
+		// which both DSH 0.2.1 and 0.2.2 expose and consume at the next step
+		// boundary.
+		minimum = "0.2.1-rc.2"
 	case "cursor":
 		// 2026.10.14 is the oldest build verified to forward postToolUse
 		// additional_context into the model turn in --print mode.
